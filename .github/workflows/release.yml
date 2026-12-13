@@ -1,4 +1,4 @@
-# Builds, checks and signs one release of Hjortron, and leaves it as a draft.
+# Builds, checks, signs and publishes one release of Hjortron, as the latest release.
 #
 # Start it from Actions → Release → Run workflow, with the tag and the commit you
 # reviewed, or:
@@ -13,10 +13,10 @@
 #      deploy key, and builds. That environment holds no signing key.
 #   2. check: runs the Pi's programs on arm64, reads every program's build info, and checks
 #      that a real release's programs hold the release key. No secret.
-#   3. publish, in the environment "release" when it publishes: signs with gunimsign, at the
-#      version written below, built with the Go written below, and creates a draft. No deploy
-#      key, and no code from the private source. A dry run never enters "release", and
-#      never sees the signing key.
+#   3. publish, in the environment "release" when it publishes, which waits for the owner's
+#      Approve: signs with gunimsign, at the version written below, built with the Go written
+#      below, and publishes the release as the latest. No deploy key, and no code from the
+#      private source. A dry run never enters "release", and never sees the signing key.
 #   4. cleanup: deletes the run's unsigned files, even when a job before it failed.
 #
 # Rules this file keeps, which a test in the private repository checks
@@ -24,6 +24,7 @@
 # secret only in its one step; inputs and other ${{ }} values reach a script only
 # through env:; no tracing; the build's own output goes to a file, never to the log.
 name: Release
+run-name: "Release ${{ inputs.tag }} from ${{ inputs.commit }}"
 
 on:
   workflow_dispatch:
@@ -37,7 +38,7 @@ on:
         required: true
         type: string
       publish:
-        description: "Make a draft release. Untick for a dry run, which makes no release."
+        description: "Publish the release, as the latest. Untick for a dry run, which makes no release."
         required: true
         type: boolean
         default: true
@@ -272,7 +273,7 @@ jobs:
           fi
 
   publish:
-    name: Sign and publish a draft
+    name: Sign and publish
     needs: [build, check]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -389,7 +390,7 @@ jobs:
             done
           done
 
-      - name: Create the draft release
+      - name: Publish the release
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -401,9 +402,19 @@ jobs:
           if [ -e hjortron-release.json.sig.next ]; then
             files+=(hjortron-release.json.sig.next SHA256SUMS.sig.next)
           fi
+          # The version must be above every release out already, as --latest points every Pi
+          # and PC at it, and they refuse one that isn't higher.
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')
+          newest=$({ grep -E '^v0\.[1-9][0-9]*\.0$' <<<"$tags" || true; } | sed -E 's/^v0\.([0-9]+)\.0$/\1/' | sort -n | tail -n 1)
+          version=${TAG#v0.}
+          version=${version%.0}
+          if [ -n "$newest" ] && [ "$version" -le "$newest" ]; then
+            echo "$TAG is not above v0.$newest.0, the newest release out. Run it with a higher version." >&2
+            exit 1
+          fi
           jq -r .notes hjortron-release.json > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --draft --repo "$GITHUB_REPOSITORY" --title "Hjortron $TAG" --notes-file "$RUNNER_TEMP/notes.md" -- "${files[@]}"
-          echo "The draft $TAG is ready. Check it before you publish it (README.md)."
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Hjortron $TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest -- "${files[@]}"
+          echo "Hjortron $TAG is published, as the latest release."
 
   # The unsigned files of a public repository's run are public for as long as they are
   # kept, so they go as soon as the release no longer needs them, also when a job before
