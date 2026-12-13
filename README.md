@@ -5,7 +5,7 @@
 ## The release key
 
 ```
-(the owner adds the public key here, as gunimsign -keygen prints it)
+bdXLxfX3NQQSHO+zCQBpV4+eJF0UK64/SzgNO/0YrKw=
 ```
 
 **Don't trust this line alone.** Whoever controls this GitHub account can change it. The fingerprint to trust is the one in the owner's password manager. A Pi shows the fingerprint of the key it trusts on its Server page.
