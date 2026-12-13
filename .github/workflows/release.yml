@@ -1,0 +1,427 @@
+# Builds, checks and signs one release of Hjortron, and leaves it as a draft.
+#
+# Start it from Actions → Release → Run workflow, with the tag and the commit you
+# reviewed, or:
+#
+#   gh workflow run release.yml -R hjortron-app/hjortron-releases -f tag=v0.20.0 -f commit=<40 hex digits>
+#
+# Untick "publish" for a dry run: it builds and checks everything, signs with keys made
+# for the run, prints each file's size and SHA-256, and makes no release.
+#
+# Four jobs, each on a fresh GitHub-hosted runner:
+#   1. build, in the environment "source": fetches the private source with the read-only
+#      deploy key, and builds. That environment holds no signing key.
+#   2. check: runs the Pi's programs on arm64, reads every program's build info, and checks
+#      that a real release's programs hold the release key. No secret.
+#   3. publish, in the environment "release" when it publishes: signs with gunimsign, at the
+#      version written below, built with the Go written below, and creates a draft. No deploy
+#      key, and no code from the private source. A dry run never enters "release", and
+#      never sees the signing key.
+#   4. cleanup: deletes the run's unsigned files, even when a job before it failed.
+#
+# Rules this file keeps, which a test in the private repository checks
+# (releases-repo/rules_test.go there): only the jobs, steps and actions it lists; each
+# secret only in its one step; inputs and other ${{ }} values reach a script only
+# through env:; no tracing; the build's own output goes to a file, never to the log.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, as v0.20.0. It must point at the commit below."
+        required: true
+        type: string
+      commit:
+        description: "The commit you reviewed, all 40 hex digits. It must be on main."
+        required: true
+        type: string
+      publish:
+        description: "Make a draft release. Untick for a dry run, which makes no release."
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One release at a time.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The Go that builds gunimsign, the SHA-256 of its linux-amd64 download from go.dev, and
+  # gunimsign's own version. All three are written here, so nothing the build job hands on
+  # chooses the program that touches the signing key.
+  SIGN_GO: go1.27.5
+  SIGN_GO_SHA256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+  GUNIMSIGN: github.com/marrasen/gunim/tools/gunimsign@v0.0.0-20261206174134-618929c140ec
+  # The bootstrap Go only starts the Go that go.mod names, which Go downloads itself and
+  # checks against sum.golang.org. It is older on purpose, so that download always happens.
+  BOOTSTRAP_GO: "1.25"
+  SOURCE_REPO: git@github.com:marrasen/hjortron.git
+  # GitHub's SSH host key, as GitHub publishes it (api.github.com/meta, ssh_keys).
+  GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: source
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.show.outputs.sums }}
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Check the inputs
+        run: |
+          if ! [[ $TAG =~ ^v0\.[1-9][0-9]{0,5}\.0$ ]]; then
+            echo "The tag must be v0.N.0, as v0.20.0." >&2
+            exit 1
+          fi
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "The commit must be all 40 hex digits, in lower case." >&2
+            exit 1
+          fi
+          echo "Release $TAG from commit $COMMIT"
+
+      # Not actions/checkout: it prints "HEAD is now at" with the commit's subject line.
+      - name: Fetch the source
+        env:
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          umask 077
+          ssh_dir="$RUNNER_TEMP/ssh"
+          mkdir "$ssh_dir"
+          trap 'rm -rf "$ssh_dir"' EXIT
+          if [ -z "$SOURCE_DEPLOY_KEY" ]; then
+            echo "The secret SOURCE_DEPLOY_KEY is empty. Add it to the source environment." >&2
+            exit 1
+          fi
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o LogLevel=ERROR"
+          git clone --quiet --no-checkout "$SOURCE_REPO" src
+
+      - name: Check the tag, the commit and the changelog
+        run: |
+          cd src
+          fail() { echo "$*" >&2; exit 1; }
+          git cat-file -e "$COMMIT^{commit}" 2>/dev/null || fail "The commit $COMMIT is not in the source."
+          tagged=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}") || fail "The tag $TAG is not in the source."
+          [ "$tagged" = "$COMMIT" ] || fail "The tag $TAG points at $tagged, not at $COMMIT."
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main || fail "The commit $COMMIT is not on main."
+          # The section from the heading "## TAG" to the next heading must hold some text.
+          notes=$(git show "$COMMIT:CHANGELOG.md" 2>/dev/null | awk -v want="## $TAG" '
+            { sub(/[ \t\r]+$/, "") }
+            $0 == want { inside = 1; next }
+            inside && /^## / { exit }
+            inside && NF { n++ }
+            END { print n + 0 }')
+          [ "$notes" -gt 0 ] || fail "CHANGELOG.md has no section for $TAG, or it is empty."
+          git -c advice.detachedHead=false checkout --quiet "$COMMIT"
+          echo "The tag $TAG points at $COMMIT, which is on main, and CHANGELOG.md has its section."
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.BOOTSTRAP_GO }}
+          cache: false
+
+      - name: Get the Go that go.mod names, checked against sum.golang.org
+        run: |
+          fail() { echo "$*" >&2; exit 1; }
+          want=$(awk '$1 == "toolchain" { t = $2 } $1 == "go" { g = "go" $2 } END { print (t != "" ? t : g) }' src/go.mod)
+          [[ $want =~ ^go1\.[0-9]+\.[0-9]+$ ]] || fail "go.mod names no Go version as go1.X.Y."
+          echo "GOTOOLCHAIN=$want" >> "$GITHUB_ENV"
+          export GOTOOLCHAIN=$want
+          cd "$RUNNER_TEMP"
+          for v in GONOSUMDB GONOSUMCHECK GOPRIVATE GOINSECURE GOFLAGS; do
+            [ -z "$(go env "$v")" ] || fail "$v is set; a release needs it empty."
+          done
+          [ "$(go env GOSUMDB)" = sum.golang.org ] || fail "GOSUMDB is not sum.golang.org."
+          [ "$(go env GOPROXY)" = https://proxy.golang.org,direct ] || fail "GOPROXY is not Go's proxy."
+          [ "$(go env GOVERSION)" = "$want" ] || fail "Go is $(go env GOVERSION), not $want."
+          mod="golang.org/toolchain@v0.0.1-$want.linux-amd64"
+          case "$(go env GOROOT)" in
+            */"$mod") ;;
+            *) fail "Go did not run the toolchain it downloaded." ;;
+          esac
+          local_sum=$(go mod download -json "$mod" | jq -r .Sum)
+          sumdb=$(curl -fsS --proto =https "https://sum.golang.org/lookup/$mod" |
+            awk -v m="golang.org/toolchain" -v v="v0.0.1-$want.linux-amd64" '$1 == m && $2 == v { print $3 }')
+          [ -n "$local_sum" ] && [ "$local_sum" = "$sumdb" ] || fail "The toolchain's sum $local_sum is not the one sum.golang.org gives: $sumdb"
+          echo "Go $want is $mod from proxy.golang.org. Go checked it against sum.golang.org,"
+          echo "and its sum $local_sum is the one sum.golang.org gives."
+
+      # The build's own output goes to a file, never to this public log: a failed build's
+      # messages hold source paths and lines. The file goes with the runner.
+      - name: Build
+        env:
+          NEXT_KEY: ${{ vars.HJORTRON_NEXT_KEY }}
+          RELEASE_KEY: ${{ vars.HJORTRON_KEY }}
+          DRY_RUN: ${{ !inputs.publish }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          made=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          if ! MADE=$made NEXT_KEY=$NEXT_KEY DRY_RUN=$DRY_RUN src/scripts/release-build.sh "$TAG" "$RUNNER_TEMP/release" > "$RUNNER_TEMP/build.log" 2>&1; then
+            echo "The build failed. Build the commit on your own PC to see why." >&2
+            exit 1
+          fi
+
+      # The SHA-256 of SHA256SUMS goes to the later jobs as this job's output, so they take
+      # only the files this job built.
+      - name: Show what was built
+        id: show
+        run: |
+          cd "$RUNNER_TEMP/release"
+          n=${TAG#v}
+          want="SHA256SUMS hjortron-release.json hjortron-touch_${n}_linux_arm64 hjortron_${n}_linux_arm64 hjortron_${n}_windows_amd64.zip "
+          [ "$(LC_ALL=C ls -A | tr '\n' ' ')" = "$want" ] || { echo "The build made other files than a release's." >&2; exit 1; }
+          ls -l
+          cat SHA256SUMS
+          cat hjortron-release.json
+          echo "sums=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    name: Run check
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+      SUMS: ${{ needs.build.outputs.sums }}
+      PUBLISH: ${{ inputs.publish }}
+      RELEASE_KEY: ${{ vars.HJORTRON_KEY }}
+      NEXT_KEY: ${{ vars.HJORTRON_NEXT_KEY }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.BOOTSTRAP_GO }}
+          cache: false
+
+      - name: Run the Pi's programs, and read every program's build info
+        run: |
+          fail() { echo "$*" >&2; exit 1; }
+          export GOTOOLCHAIN=local
+          [[ $TAG =~ ^v0\.([1-9][0-9]{0,5})\.0$ ]] || fail "The tag must be v0.N.0."
+          version=${BASH_REMATCH[1]}
+          n=0.$version.0
+          mark=$(printf 'hjortron-server-version %06d' "$version")
+          cd release
+          [ "$(LC_ALL=C ls -A | tr '\n' ' ')" = "SHA256SUMS hjortron-release.json hjortron-touch_${n}_linux_arm64 hjortron_${n}_linux_arm64 hjortron_${n}_windows_amd64.zip " ] || fail "The files are not the build's."
+          [ "$(sha256sum SHA256SUMS | cut -d' ' -f1)" = "$SUMS" ] || fail "SHA256SUMS is not the one the build job made."
+          sha256sum --quiet -c SHA256SUMS || fail "A file differs from SHA256SUMS."
+          [ "$(jq -r .version hjortron-release.json)" = "$version" ] || fail "The manifest's version is not $version."
+          [ "$(jq -r .commit hjortron-release.json)" = "$COMMIT" ] || fail "The manifest's commit is not $COMMIT."
+          server=hjortron_${n}_linux_arm64
+          touch=hjortron-touch_${n}_linux_arm64
+          chmod +x "$server" "$touch"
+          [ "$(./"$server" version | head -n 1)" = "$mark" ] || fail "$server doesn't say version $version."
+          [ "$(./"$touch" -version | head -n 1)" = "$mark" ] || fail "$touch doesn't say version $version."
+          unzip -q "hjortron_${n}_windows_amd64.zip" -d windows
+          [ "$(ls -A windows | tr '\n' ' ')" = "hjortron-cardwriter.exe hjortron.exe " ] || fail "The zip holds other files than hjortron.exe and hjortron-cardwriter.exe."
+          # hjortron.exe carries the card writer and the Pi's release, and checks each by the SHA-256 built into it.
+          LC_ALL=C grep -qaF -- "$(sha256sum windows/hjortron-cardwriter.exe | cut -d' ' -f1)" windows/hjortron.exe || fail "hjortron.exe doesn't carry this card writer."
+          LC_ALL=C grep -qaF -- "$(sha256sum hjortron-release.json | cut -d' ' -f1)" windows/hjortron.exe || fail "hjortron.exe doesn't carry this release's manifest."
+          # A test build carries a build tag, such as updatetest. None may be released.
+          for prog in "$server" "$touch" windows/hjortron.exe windows/hjortron-cardwriter.exe; do
+            info=$(go version -m "$prog") || fail "$prog has no Go build info."
+            ! grep -qE '^[[:space:]]*build[[:space:]]+-tags=' <<<"$info" || fail "$prog was built with build tags."
+            grep -qxE "[[:space:]]*build[[:space:]]+vcs.revision=$COMMIT" <<<"$info" || fail "$prog was not built from $COMMIT."
+            grep -qxE '[[:space:]]*build[[:space:]]+vcs.modified=false' <<<"$info" || fail "$prog was built from a changed checkout."
+            grep -qxE '[[:space:]]*build[[:space:]]+CGO_ENABLED=0' <<<"$info" || fail "$prog was built with cgo."
+            echo "$prog: built from $COMMIT, with no build tags and no cgo."
+          done
+          # The source's build checks the keys too, but this check runs no code of the source's.
+          # A real release's programs hold the release key, and during a changeover the next key.
+          for prog in "$server" "$touch" windows/hjortron.exe; do
+            if [ "$PUBLISH" = true ]; then
+              [ "$(base64 -d <<<"$RELEASE_KEY" 2>/dev/null | wc -c)" = 32 ] || fail "The variable HJORTRON_KEY is not a public key."
+              LC_ALL=C grep -qaF -- "$RELEASE_KEY" "$prog" || fail "$prog doesn't hold the release key HJORTRON_KEY."
+            fi
+            if [ -n "$NEXT_KEY" ]; then
+              [ "$(base64 -d <<<"$NEXT_KEY" 2>/dev/null | wc -c)" = 32 ] || fail "The variable HJORTRON_NEXT_KEY is not a public key."
+              LC_ALL=C grep -qaF -- "$NEXT_KEY" "$prog" || fail "$prog doesn't hold the next key HJORTRON_NEXT_KEY."
+            fi
+          done
+          if [ "$PUBLISH" = true ]; then
+            echo "Each program holds the release key HJORTRON_KEY${NEXT_KEY:+, and the next key HJORTRON_NEXT_KEY}."
+          fi
+
+  publish:
+    name: Sign and publish a draft
+    needs: [build, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.publish && 'release' || '' }}
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      PUBLISH: ${{ inputs.publish }}
+      SUMS: ${{ needs.build.outputs.sums }}
+      RELEASE_KEY: ${{ vars.HJORTRON_KEY }}
+      NEXT_KEY: ${{ vars.HJORTRON_NEXT_KEY }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release
+
+      # Go from go.dev, checked against the SHA-256 written in this file, not setup-go's.
+      - name: Get Go and gunimsign, at the versions written in this file
+        run: |
+          fail() { echo "$*" >&2; exit 1; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto =https --proto-redir =https -o go.tar.gz "https://go.dev/dl/$SIGN_GO.linux-amd64.tar.gz"
+          [ "$(sha256sum go.tar.gz | cut -d' ' -f1)" = "$SIGN_GO_SHA256" ] || fail "The Go download's SHA-256 is not SIGN_GO_SHA256."
+          tar -xzf go.tar.gz
+          rm go.tar.gz
+          export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local
+          for v in GONOSUMDB GONOSUMCHECK GOPRIVATE GOINSECURE GOFLAGS; do
+            [ -z "$(go env "$v")" ] || fail "$v is set; signing needs it empty."
+          done
+          [ "$(go env GOSUMDB)" = sum.golang.org ] || fail "GOSUMDB is not sum.golang.org."
+          [ "$(go env GOPROXY)" = https://proxy.golang.org,direct ] || fail "GOPROXY is not Go's proxy."
+          [ "$(go env GOVERSION)" = "$SIGN_GO" ] || fail "Go is $(go env GOVERSION), not $SIGN_GO."
+          GOBIN="$RUNNER_TEMP/bin" go install "$GUNIMSIGN"
+          echo "$GUNIMSIGN, built with $(go env GOVERSION), checked against sum.golang.org."
+
+      - name: Check the files
+        run: |
+          fail() { echo "$*" >&2; exit 1; }
+          cd release
+          n=${TAG#v}
+          [ "$(LC_ALL=C ls -A | tr '\n' ' ')" = "SHA256SUMS hjortron-release.json hjortron-touch_${n}_linux_arm64 hjortron_${n}_linux_arm64 hjortron_${n}_windows_amd64.zip " ] || fail "The files are not the build's."
+          [ "$(sha256sum SHA256SUMS | cut -d' ' -f1)" = "$SUMS" ] || fail "SHA256SUMS is not the one the build job made."
+          sha256sum --quiet -c SHA256SUMS || fail "A file differs from SHA256SUMS."
+          [ "$(jq -r .tag hjortron-release.json)" = "$TAG" ] || fail "The manifest's tag is not $TAG."
+          [ "$(jq -r .nextKey hjortron-release.json)" = "$NEXT_KEY" ] || fail "The manifest's nextKey is not the variable HJORTRON_NEXT_KEY."
+
+      # gunimsign writes FILE.sig. During a key changeover it also signs with the next key:
+      # it signs a copy in a folder of its own, and that FILE.sig becomes FILE.sig.next.
+      # Each signature is then checked against its public key. A dry run signs with keys
+      # made for the run: it never enters the environment that holds the secrets, and names them
+      # only when publishing.
+      - name: Sign
+        env:
+          HJORTRON_SIGN_KEY: ${{ inputs.publish && secrets.HJORTRON_SIGN_KEY || '' }}
+          HJORTRON_SIGN_KEY_NEXT: ${{ inputs.publish && secrets.HJORTRON_SIGN_KEY_NEXT || '' }}
+        run: |
+          fail() { echo "$*" >&2; exit 1; }
+          umask 077
+          gunimsign="$RUNNER_TEMP/bin/gunimsign"
+          files=(hjortron-release.json SHA256SUMS)
+          cd release
+          if [ "$PUBLISH" != true ]; then
+            unset HJORTRON_SIGN_KEY HJORTRON_SIGN_KEY_NEXT
+            mkdir "$RUNNER_TEMP/dry"
+            now_pub=$("$gunimsign" -keygen "$RUNNER_TEMP/dry/now")
+            next_pub=$("$gunimsign" -keygen "$RUNNER_TEMP/dry/next")
+            now_key=$(cat "$RUNNER_TEMP/dry/now")
+            next_key=$(cat "$RUNNER_TEMP/dry/next")
+            rm -rf "$RUNNER_TEMP/dry"
+            echo "Dry run: signing with keys made for this run, $now_pub and $next_pub."
+          else
+            [ -n "$HJORTRON_SIGN_KEY" ] || fail "The secret HJORTRON_SIGN_KEY is empty."
+            [ -n "$RELEASE_KEY" ] || fail "The variable HJORTRON_KEY, the release key's public half, is empty."
+            now_key=$HJORTRON_SIGN_KEY
+            now_pub=$RELEASE_KEY
+            next_key=${HJORTRON_SIGN_KEY_NEXT:-}
+            next_pub=$NEXT_KEY
+            if [ -n "$next_pub" ] && [ -z "$next_key" ]; then
+              fail "The manifest names a next key, but the secret HJORTRON_SIGN_KEY_NEXT is empty."
+            fi
+            if [ -z "$next_pub" ] && [ -n "$next_key" ]; then
+              fail "The secret HJORTRON_SIGN_KEY_NEXT is set, but the variable HJORTRON_NEXT_KEY is empty."
+            fi
+          fi
+          # verify FILE SIGNATURE PUBLIC: the public key is base64, as gunimsign prints it.
+          verify() {
+            local der="$RUNNER_TEMP/pub.der" sig="$RUNNER_TEMP/sig.bin"
+            { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; base64 -d <<<"$3"; } > "$der"
+            base64 -d < "$2" > "$sig"
+            openssl pkeyutl -verify -pubin -keyform DER -inkey "$der" -rawin -in "$1" -sigfile "$sig" >/dev/null ||
+              fail "The signature $2 doesn't check with its key."
+            rm -f "$der" "$sig"
+          }
+          for f in "${files[@]}"; do
+            GUNIM_SIGN_KEY=$now_key "$gunimsign" "$f"
+            verify "$f" "$f.sig" "$now_pub"
+          done
+          if [ -n "$next_key" ]; then
+            mkdir "$RUNNER_TEMP/next"
+            for f in "${files[@]}"; do
+              cp "$f" "$RUNNER_TEMP/next/$f"
+              GUNIM_SIGN_KEY=$next_key "$gunimsign" "$RUNNER_TEMP/next/$f"
+              mv "$RUNNER_TEMP/next/$f.sig" "$f.sig.next"
+              verify "$f" "$f.sig.next" "$next_pub"
+            done
+            rm -rf "$RUNNER_TEMP/next"
+          fi
+          ls -l
+          for f in "${files[@]}"; do
+            for sig in "$f.sig" "$f.sig.next"; do
+              if [ -e "$sig" ]; then echo "$sig: $(cat "$sig")"; fi
+            done
+          done
+
+      - name: Create the draft release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          n=${TAG#v}
+          files=("hjortron_${n}_linux_arm64" "hjortron-touch_${n}_linux_arm64" "hjortron_${n}_windows_amd64.zip"
+            hjortron-release.json hjortron-release.json.sig SHA256SUMS SHA256SUMS.sig)
+          if [ -e hjortron-release.json.sig.next ]; then
+            files+=(hjortron-release.json.sig.next SHA256SUMS.sig.next)
+          fi
+          jq -r .notes hjortron-release.json > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --draft --repo "$GITHUB_REPOSITORY" --title "Hjortron $TAG" --notes-file "$RUNNER_TEMP/notes.md" -- "${files[@]}"
+          echo "The draft $TAG is ready. Check it before you publish it (README.md)."
+
+  # The unsigned files of a public repository's run are public for as long as they are
+  # kept, so they go as soon as the release no longer needs them, also when a job before
+  # failed. This job alone may delete them, and holds nothing else.
+  cleanup:
+    name: Delete the build's files from the run
+    needs: [build, check, publish]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the build's files from the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' |
+            while read -r id; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            done
