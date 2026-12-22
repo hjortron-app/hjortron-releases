@@ -1,9 +1,9 @@
 # Builds, checks, signs and publishes one release of Hjortron, as the latest release.
 #
-# Start it from Actions → Release → Run workflow, with the tag and the commit you
-# reviewed, or:
+# Start it from Actions → Release → Run workflow, with the version and the commit
+# you reviewed, or:
 #
-#   gh workflow run release.yml -R hjortron-app/hjortron-releases -f tag=v0.20.0 -f commit=<40 hex digits>
+#   gh workflow run release.yml -R hjortron-app/hjortron-releases -f version=33 -f commit=<40 hex digits>
 #
 # Untick "publish" for a dry run: it builds and checks everything, signs with keys made
 # for the run, prints each file's size and SHA-256, and makes no release.
@@ -24,13 +24,13 @@
 # secret only in its one step; inputs and other ${{ }} values reach a script only
 # through env:; no tracing; the build's own output goes to a file, never to the log.
 name: Release
-run-name: "Release ${{ inputs.tag }} from ${{ inputs.commit }}"
+run-name: "Release ${{ inputs.version }} from ${{ inputs.commit }}"
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "The release's tag, as v0.20.0. It must point at the commit below."
+      version:
+        description: "The release's version, a number alone, as 33. Its tag, v0.33.0, must point at the commit below."
         required: true
         type: string
       commit:
@@ -79,13 +79,13 @@ jobs:
     outputs:
       sums: ${{ steps.show.outputs.sums }}
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: v0.${{ inputs.version }}.0
       COMMIT: ${{ inputs.commit }}
     steps:
       - name: Check the inputs
         run: |
           if ! [[ $TAG =~ ^v0\.[1-9][0-9]{0,5}\.0$ ]]; then
-            echo "The tag must be v0.N.0, as v0.20.0." >&2
+            echo "The version must be a number alone, as 33. The tag it gives, $TAG, isn't v0.N.0." >&2
             exit 1
           fi
           if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
@@ -206,7 +206,7 @@ jobs:
     permissions:
       contents: read
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: v0.${{ inputs.version }}.0
       COMMIT: ${{ inputs.commit }}
       SUMS: ${{ needs.build.outputs.sums }}
       PUBLISH: ${{ inputs.publish }}
@@ -281,7 +281,7 @@ jobs:
     permissions:
       contents: write
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: v0.${{ inputs.version }}.0
       PUBLISH: ${{ inputs.publish }}
       SUMS: ${{ needs.build.outputs.sums }}
       RELEASE_KEY: ${{ vars.HJORTRON_KEY }}
@@ -409,12 +409,12 @@ jobs:
           version=${TAG#v0.}
           version=${version%.0}
           if [ -n "$newest" ] && [ "$version" -le "$newest" ]; then
-            echo "$TAG is not above v0.$newest.0, the newest release out. Run it with a higher version." >&2
+            echo "Version $version is not above version $newest, the newest release out. Run it with a higher version." >&2
             exit 1
           fi
           jq -r .notes hjortron-release.json > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Hjortron $TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest -- "${files[@]}"
-          echo "Hjortron $TAG is published, as the latest release."
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Hjortron $version" --notes-file "$RUNNER_TEMP/notes.md" --latest -- "${files[@]}"
+          echo "Hjortron $version is published, as the latest release."
 
   # The unsigned files of a public repository's run are public for as long as they are
   # kept, so they go as soon as the release no longer needs them, also when a job before
